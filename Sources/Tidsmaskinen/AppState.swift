@@ -15,6 +15,9 @@ final class AppState: ObservableObject {
     /// (then clears it). Lets the menu-bar glance send you straight to the
     /// oldest week that still has unattributed items.
     @Published var reviewTargetWeekStart: Date?
+    /// Set with `reviewTargetWeekStart` when the target's rows are not in
+    /// Review's default list (app-only, short or hidden time).
+    @Published var reviewTargetLanding: ReviewLanding?
     @Published var showSignIn: Bool = false
     /// True until the stored Microsoft identity has been looked up at launch,
     /// so the health check doesn't report "signed out" for the first second.

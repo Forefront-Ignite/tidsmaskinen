@@ -53,11 +53,39 @@ struct WeeklyReport {
     /// Overlapping meetings of the same standing, resolved or not. Unresolved
     /// ones bill twice until the user picks the meeting they were in.
     let doubleBookings: [MeetingBilling.DoubleBooking]
+    /// Captured time with no customer, per day: the unattributed bucket plus
+    /// ignored-repo time (which the report never bills). It is the day's
+    /// captured total rounded once in `rounding`, minus `dayTotals`, so
+    /// assigning time moves it between the two without changing Captured.
+    let notAttributedPerDay: [Double]
+    /// Seconds per day (7 entries) of `notAttributedPerDay`, by the signal
+    /// Review lists it under. `notAttributedLines(hidden:reviewMinMinutes:)`
+    /// groups these for the report's Not attributed lane.
+    let notAttributedSignals: [NotAttributedSignal: [Double]]
+    /// The same time unrounded and before dedup, per signal for the week:
+    /// what Review measures an item by when it applies its threshold.
+    let notAttributedSignalSeconds: [NotAttributedSignal: Double]
+    /// App names seen on not-attributed samples, by bundle id.
+    let appNames: [String: String]
+    /// Raw focus hours across every bucket, billed or not: samples (Cells
+    /// calls included) and booked meetings. A double booking counts twice.
+    let keyboardHours: Double
+    let meetingHours: Double
+    /// Hours billed twice because two meetings overlapped and neither was
+    /// picked in Review: meeting time beyond the meetings' wall-clock union.
+    let doubleBookedHours: Double
+    let rounding: ReportRounding
     var grandTotal: Double { dayTotals.reduce(0, +) }
     var unattributedTotal: Double { unattributedPerDay.reduce(0, +) }
+    /// Attributed plus not attributed, per day: everything captured.
+    var capturedPerDay: [Double] { zip(dayTotals, notAttributedPerDay).map(+) }
+    var capturedTotal: Double { capturedPerDay.reduce(0, +) }
+    var notAttributedTotal: Double { notAttributedPerDay.reduce(0, +) }
 
     static let unattributedID = "__unattributed__"
     static let unattributedLabel = "Unattributed"
+    /// Time in an ignored repo. Never billed and never a row, but captured.
+    static let ignoredRepoID = "__ignored_repo__"
 
     /// Reads one period's inputs and computes its report.
     static func load(from database: AppDatabase, week: DateInterval, matcher: RuleMatcher,
@@ -87,13 +115,15 @@ struct WeeklyReport {
                         sampleIntervalSeconds: Int,
                         rounding: ReportRounding = .nearest) -> WeeklyReport {
         var engine = DedupEngine(week: week)
+        var appNames: [String: String] = [:]
         let records = collectRecords(
             samples: samples,
             events: events,
             overlapChoices: overlapChoices,
             cellsCalls: cellsCalls,
             matcher: matcher,
-            sampleIntervalSeconds: sampleIntervalSeconds
+            sampleIntervalSeconds: sampleIntervalSeconds,
+            appNames: &appNames
         )
         for record in records {
             engine.add(record)
@@ -106,41 +136,28 @@ struct WeeklyReport {
         var breakdowns: [String: Breakdown] = [:]
 
         var raw: [(id: String, label: String, color: String?, hours: [Double])] = []
+        var keyboardSeconds = 0.0
+        var meetingSeconds = 0.0
         for (bucketID, bySource) in engine.perBucketPerSource {
             var seconds = Array(repeating: 0.0, count: 7)
-            for (_, arr) in bySource {
+            for (kind, arr) in bySource {
                 for d in 0..<7 { seconds[d] += arr[d] }
+                switch kind {
+                case .samples: keyboardSeconds += arr.reduce(0, +)
+                case .events: meetingSeconds += arr.reduce(0, +)
+                }
             }
             if bucketID == unattributedID {
                 unattributedSeconds = seconds
                 continue
             }
+            if bucketID == ignoredRepoID { continue }
             let (label, color) = labelAndColor(forBucketID: bucketID, matcher: matcher)
             raw.append((bucketID, label, color, seconds.map { $0 / 3600.0 }))
             breakdowns[bucketID] = makeBreakdown(rowID: bucketID, engine: engine)
         }
-        // Round each cell at construction time so the grid and the TSV stay
-        // self-consistent (row total = its cells, column total = its cells),
-        // then keep every day's true total: a positive residue lands on that
-        // day's largest bucket, a negative one comes off the largest buckets
-        // that still have time, so seven 0.10 h slivers can't add a phantom
-        // 0.75 and three rounded-up slivers can't overstate the day.
         raw.sort { $0.id < $1.id }   // deterministic tie-breaking
-        var rounded = raw.map { $0.hours.map { rounding.round($0) } }
-        for d in 0..<7 {
-            let trueTotal = rounding.round(raw.reduce(0) { $0 + $1.hours[d] })
-            var diff = trueTotal - rounded.reduce(0) { $0 + $1[d] }
-            while diff <= -0.125 {
-                guard let i = raw.indices.filter({ rounded[$0][d] > 0 })
-                        .max(by: { raw[$0].hours[d] < raw[$1].hours[d] }) else { break }
-                let step = min(rounded[i][d], (-diff * 4).rounded() / 4)
-                rounded[i][d] -= step
-                diff += step
-            }
-            if diff >= 0.125, let i = raw.indices.max(by: { raw[$0].hours[d] < raw[$1].hours[d] }) {
-                rounded[i][d] += diff
-            }
-        }
+        let rounded = roundKeepingDayTotals(raw.map(\.hours), rounding: rounding)
         for (i, r) in raw.enumerated() {
             rows.append(Row(id: r.id, label: r.label, color: r.color, perDayHours: rounded[i], rawPerDayHours: r.hours))
             for d in 0..<7 { dayTotals[d] += rounded[i][d] }
@@ -151,6 +168,30 @@ struct WeeklyReport {
             return lhs.totalHours > rhs.totalHours
         }
 
+        var notAttributedSeconds = Array(repeating: 0.0, count: 7)
+        for perDay in engine.notAttributedSignals.values {
+            for d in 0..<7 { notAttributedSeconds[d] += perDay[d] }
+        }
+        // Captured is rounded once per day; the lane gets what is left after
+        // the attributed total, so assigning time never changes Captured.
+        let notAttributedPerDay = (0..<7).map { d in
+            let rawCaptured = raw.reduce(0) { $0 + $1.hours[d] } + notAttributedSeconds[d] / 3600
+            return max(0, rounding.round(rawCaptured) - dayTotals[d])
+        }
+        // Review decides open vs short on unrounded seconds per item, so the
+        // lane does too (the engine credits whole seconds).
+        var signalSeconds: [NotAttributedSignal: Double] = [:]
+        var meetingIntervals: [DateInterval] = []
+        for record in records where record.end > record.start {
+            guard let iv = DateInterval(start: record.start, end: record.end).intersectionIfPositive(with: week) else { continue }
+            if let signal = record.signal { signalSeconds[signal, default: 0] += iv.duration }
+            if record.source == .events { meetingIntervals.append(iv) }
+        }
+        // Two meetings at once both bill until one is picked: the excess over
+        // the meetings' wall-clock union.
+        let meetingUnion = DateInterval.union(meetingIntervals).reduce(0) { $0 + $1.duration }
+        let doubleBooked = max(0, meetingIntervals.reduce(0) { $0 + $1.duration } - meetingUnion)
+
         let agent = agentSeconds(week: week, sessions: sessions, claudeDeltas: claudeDeltas, matcher: matcher)
         return WeeklyReport(
             week: week,
@@ -160,8 +201,43 @@ struct WeeklyReport {
             breakdownsByRowID: breakdowns,
             activeHours: engine.attributedActiveSeconds / 3600.0,
             agentHoursByRowID: agent.mapValues { $0 / 3600.0 },
-            doubleBookings: MeetingBilling.doubleBookings(events: events, matcher: matcher, choices: overlapChoices)
+            doubleBookings: MeetingBilling.doubleBookings(events: events, matcher: matcher, choices: overlapChoices),
+            notAttributedPerDay: notAttributedPerDay,
+            notAttributedSignals: engine.notAttributedSignals,
+            notAttributedSignalSeconds: signalSeconds,
+            appNames: appNames,
+            keyboardHours: keyboardSeconds / 3600.0,
+            meetingHours: meetingSeconds / 3600.0,
+            doubleBookedHours: doubleBooked / 3600.0,
+            rounding: rounding
         )
+    }
+
+    /// Rounds every cell in `rounding`, then keeps each day's true total so
+    /// the grid and the TSV stay self-consistent (row total = its cells,
+    /// column total = its cells): a positive residue lands on that day's
+    /// largest line, a negative one comes off the largest lines that still
+    /// have time, so seven 0.10 h slivers can't add a phantom 0.75 and three
+    /// rounded-up slivers can't overstate the day. `hours` is lines × 7 days;
+    /// `dayTotals` pins the totals to keep when the caller already has them.
+    static func roundKeepingDayTotals(_ hours: [[Double]], rounding: ReportRounding,
+                                      dayTotals: [Double]? = nil) -> [[Double]] {
+        var rounded = hours.map { $0.map { rounding.round($0) } }
+        for d in 0..<7 {
+            let trueTotal = dayTotals?[d] ?? rounding.round(hours.reduce(0) { $0 + $1[d] })
+            var diff = trueTotal - rounded.reduce(0) { $0 + $1[d] }
+            while diff <= -0.125 {
+                guard let i = hours.indices.filter({ rounded[$0][d] > 0 })
+                        .max(by: { hours[$0][d] < hours[$1][d] }) else { break }
+                let step = min(rounded[i][d], (-diff * 4).rounded() / 4)
+                rounded[i][d] -= step
+                diff += step
+            }
+            if diff >= 0.125, let i = hours.indices.max(by: { hours[$0][d] < hours[$1][d] }) {
+                rounded[i][d] += diff
+            }
+        }
+        return rounded
     }
 
     private static func makeBreakdown(rowID: String, engine: DedupEngine) -> Breakdown {
@@ -322,6 +398,9 @@ struct WeeklyReport {
         let start: Date
         let end: Date
         let contributor: ContributorInfo?
+        /// Set on every record without a customer (unattributed or ignored
+        /// repo), so not-attributed time can be told apart by its signal.
+        var signal: NotAttributedSignal? = nil
     }
 
     private struct ContributorInfo {
@@ -353,13 +432,15 @@ struct WeeklyReport {
     /// Lays meetings and samples on one focus timeline. A meeting bills its
     /// booked time after double bookings are settled; each active sample
     /// bills from its capture to the next sample, minus meeting time. Calls
-    /// and agent runtime bill nothing.
+    /// and agent runtime bill nothing. Ignored-repo time goes to its own
+    /// bucket: never billed, but part of what was captured.
     private static func collectRecords(samples: [ActivitySample],
                                         events: [CalendarEvent],
                                         overlapChoices: [MeetingOverlapChoice],
                                         cellsCalls: [CellsCall],
                                         matcher: RuleMatcher,
-                                        sampleIntervalSeconds: Int) -> [AttributedRecord] {
+                                        sampleIntervalSeconds: Int,
+                                        appNames: inout [String: String]) -> [AttributedRecord] {
         var records: [AttributedRecord] = []
         records.reserveCapacity(samples.count + events.count)
 
@@ -367,10 +448,13 @@ struct WeeklyReport {
         for m in billed {
             let result = m.attribution.asAttributionResult
             let contributor = contributorInfo(forEvent: m.event)
+            // Review lists a series as one item, a single meeting as its own.
+            let signal: NotAttributedSignal? = result.customer == nil
+                ? .meeting(m.event.seriesMasterID.map { "series:" + $0 } ?? "event:" + m.event.id) : nil
             for iv in m.intervals {
                 records.append(AttributedRecord(
                     bucketID: rowKey(customer: result.customer, project: result.project),
-                    source: .events, start: iv.start, end: iv.end, contributor: contributor))
+                    source: .events, start: iv.start, end: iv.end, contributor: contributor, signal: signal))
             }
         }
 
@@ -383,17 +467,46 @@ struct WeeklyReport {
         for (sample, pieces) in spans {
             // Cut at your join and leave times: inside a stay it is the call's.
             for (piece, call) in calls.billable(sample, pieces: pieces) {
-                if call == nil, matcher.isRepoIgnored(sample: sample) { continue }
+                if call == nil, matcher.isRepoIgnored(sample: sample) {
+                    let slug = [sample.gitRemoteURL, matcher.session(for: sample)?.gitRemoteURL]
+                        .compactMap { $0.flatMap(RuleMatcher.gitSlug(fromRemote:)) }
+                        .first(where: matcher.isRepoIgnored(slug:)) ?? ""
+                    records.append(AttributedRecord(bucketID: ignoredRepoID, source: .samples,
+                                                    start: piece.start, end: piece.end, contributor: nil,
+                                                    signal: .ignoredRepo(slug)))
+                    continue
+                }
                 let result = call.map(matcher.attribute(cellsCall:)) ?? matcher.attribute(sample)
                 let contributor = call.map { contributorInfo(forCellsCall: $0, matcher: matcher) }
                     ?? matcher.session(for: sample).map(contributorInfo(forClaudeSession:))
                     ?? contributorInfo(forSample: sample, rule: result.matchingRule)
+                var signal: NotAttributedSignal?
+                if result.customer == nil {
+                    signal = call.map { .cellsCall($0.id) } ?? notAttributedSignal(for: sample, matcher: matcher)
+                    if case .app(let bundle)? = signal, let name = sample.appName, !name.isEmpty {
+                        appNames[bundle] = name
+                    }
+                }
                 records.append(AttributedRecord(
                     bucketID: rowKey(customer: result.customer, project: result.project),
-                    source: .samples, start: piece.start, end: piece.end, contributor: contributor))
+                    source: .samples, start: piece.start, end: piece.end, contributor: contributor, signal: signal))
             }
         }
         return records
+    }
+
+    /// The signal Review files a sample under: its repo (or its session's),
+    /// then the session, the site, the app — in `ReviewQueue.rows`' order.
+    private static func notAttributedSignal(for sample: ActivitySample, matcher: RuleMatcher) -> NotAttributedSignal {
+        let session = matcher.session(for: sample)
+        if let remote = sample.gitRemoteURL ?? session?.gitRemoteURL, let slug = RuleMatcher.gitSlug(fromRemote: remote) {
+            return .repo(slug)
+        }
+        if let session { return .agentSession(session.id) }
+        if let host = sample.chromeHost {
+            return .host(host, path: sample.chromeURL.flatMap { RuleMatcher.urlPathPrefix($0) })
+        }
+        return .app(sample.appBundleID ?? "")
     }
 
     /// Wall-clock seconds per bucket during which an agent session for that
@@ -443,6 +556,8 @@ struct WeeklyReport {
         /// wall-clock second counted at most once regardless of parallel work,
         /// so it never exceeds elapsed time. Filled by `finalize()`.
         var attributedActiveSeconds: Double = 0
+        /// Seconds per day credited to not-attributed records, by signal.
+        var notAttributedSignals: [NotAttributedSignal: [Double]] = [:]
 
         private var recordsByBucket: [String: [AttributedRecord]] = [:]
 
@@ -476,7 +591,7 @@ struct WeeklyReport {
             var attributedUnion = [Bool](repeating: false, count: weekSeconds)
 
             for (bucketID, recs) in recordsByBucket {
-                let isAttributed = bucketID != WeeklyReport.unattributedID
+                let isAttributed = bucketID != WeeklyReport.unattributedID && bucketID != WeeklyReport.ignoredRepoID
                 let sorted = recs.sorted(by: WeeklyReport.byPriority)
 
                 var bySource: [Breakdown.SourceKind: [Double]] = [:]
@@ -494,6 +609,7 @@ struct WeeklyReport {
                     touched.append((s, e))
 
                     var arr = bySource[record.source] ?? Array(repeating: 0.0, count: 7)
+                    var signalArr = Array(repeating: 0.0, count: 7)
                     var addedTotal = 0
                     var i = s
                     // Meetings were settled by MeetingBilling: a double booking
@@ -505,6 +621,7 @@ struct WeeklyReport {
                             let limit = min(e, daySecondOffsets[d + 1])
                             if isAttributed { for k in i..<limit { attributedUnion[k] = true } }
                             arr[d] += Double(limit - i)
+                            signalArr[d] += Double(limit - i)
                             addedTotal += limit - i
                             i = limit
                         }
@@ -523,10 +640,18 @@ struct WeeklyReport {
                         }
                         let secs = j - i
                         arr[d] += Double(secs)
+                        signalArr[d] += Double(secs)
                         addedTotal += secs
                         i = j
                     }
                     bySource[record.source] = arr
+                    if !isAttributed, addedTotal > 0 {
+                        // Every record outside a customer bucket carries a signal.
+                        let signal = record.signal ?? .app("")
+                        var total = notAttributedSignals[signal] ?? Array(repeating: 0.0, count: 7)
+                        for d in 0..<7 { total[d] += signalArr[d] }
+                        notAttributedSignals[signal] = total
+                    }
 
                     if let info = record.contributor, addedTotal > 0 {
                         secsByID[info.id, default: 0] += Double(addedTotal)
