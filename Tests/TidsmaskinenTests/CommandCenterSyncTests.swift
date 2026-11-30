@@ -217,4 +217,36 @@ final class CommandCenterSyncTests: XCTestCase {
         XCTAssertEqual(series?.projectID, "p-new")
     }
 
+    /// A merged reference takes the project's customer as of this feed: when
+    /// the same sync moves the project to another client, the reference must
+    /// follow it rather than keep the customer it had before.
+    func testMergedReferencesTakeTheCustomerFromThisFeed() async throws {
+        let db = try AppDatabase.inMemoryForTesting()
+        let now = Date()
+        try db.upsert(Customer(id: "a", name: "A", color: nil, createdAt: now,
+                               externalSource: ExternalSource.commandCenter.rawValue, externalID: "ca",
+                               externalSyncedAt: now))
+        try db.upsert(Project(id: "p-old", customerID: "a", name: "P", color: nil, createdAt: now,
+                              externalSource: ExternalSource.commandCenterArchived.rawValue, externalID: "e1",
+                              externalSyncedAt: now))
+        try db.upsert(Project(id: "p-new", customerID: "a", name: "P", color: nil, createdAt: now,
+                              externalSource: ExternalSource.commandCenter.rawValue, externalID: "e1",
+                              externalSyncedAt: now))
+        try db.upsert(Rule(id: "r", customerID: "a", projectID: "p-old", kind: .gitRepoSlug,
+                           pattern: "p/*", priority: 100, createdAt: now))
+
+        let sync = CommandCenterSync(database: db, client: CommandCenterClient())
+        _ = try await sync.reconcile(
+            clients: [CommandCenter.Client(id: "ca", name: "A", status: "active"),
+                      CommandCenter.Client(id: "cb", name: "B", status: "active")],
+            projects: [project(id: "e1", name: "P", clientId: "cb", clientName: "B")]
+        )
+
+        let b = try XCTUnwrap(try db.customer(externalSource: .commandCenter, externalID: "cb"))
+        XCTAssertEqual(try db.allProjectsIncludingArchived().map(\.customerID), [b.id])
+        let rule = try XCTUnwrap(try db.allRules().first)
+        XCTAssertEqual(rule.projectID, "p-new")
+        XCTAssertEqual(rule.customerID, b.id)
+    }
+
 }
