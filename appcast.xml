@@ -295,5 +295,13 @@
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <enclosure url="https://forefront-ignite.github.io/tidsmaskinen/releases/v0.5.0/Tidsmaskinen.zip" sparkle:edSignature="sA/lpFPEkVeRsvW0341wbTN/d8KvMR/DTrGCoIM+Epm2bI4RqmBwiDCnqZ2enQDY5imyjzp72SqLve+eCASaAg==" length="5515363" type="application/octet-stream" />
         </item>
+        <item>
+            <title>Version 0.5.1</title>
+            <sparkle:version>0.5.1</sparkle:version>
+            <sparkle:shortVersionString>0.5.1</sparkle:shortVersionString>
+            <pubDate>Mon, 30 Nov 2026 08:55:37 +0000</pubDate>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://forefront-ignite.github.io/tidsmaskinen/releases/v0.5.1/Tidsmaskinen.zip" sparkle:edSignature="VwfTrvjvEygxe0uWDX8vgjlZG96QbHemO1Srv11ypWbH+KGc0LC3C9Y/6uM4qvwMIGi7yvrCIN2MjoQknX/VBA==" length="5517132" type="application/octet-stream" />
+        </item>
     </channel>
 </rss>
