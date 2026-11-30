@@ -171,6 +171,11 @@ struct ReviewView: View {
     /// snap to it and clear the request. Returns whether a target was consumed.
     @discardableResult
     private func consumeReviewTarget() -> Bool {
+        if let landing = state.reviewTargetLanding {
+            state.reviewTargetLanding = nil
+            filter = landing.filter
+            showShort = landing.showShort
+        }
         if let day = state.reviewTargetDay {
             // A single day: its week, then the day chip. Each change reloads.
             state.reviewTargetDay = nil
@@ -1765,4 +1770,10 @@ private struct PathAssignRow: View {
         .padding(12)
         .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 12))
     }
+}
+
+/// Which list Review opens on when another screen sends you there.
+struct ReviewLanding: Equatable {
+    var filter: ReviewView.Filter
+    var showShort: Bool = false
 }

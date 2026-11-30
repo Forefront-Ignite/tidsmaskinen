@@ -30,6 +30,9 @@ struct WeeklyReportView: View {
     @State private var openCountPerDay: [Int] = Array(repeating: 0, count: 7)
     @State private var openHoursPerDay: [Double] = Array(repeating: 0, count: 7)
     @State private var reported: ReportedWeek?
+    /// Captured time with no customer, split the way Review treats it.
+    @State private var notAttributed: [NotAttributedLine] = []
+    @State private var notAttributedExpanded = true
     @State private var hasExpandedInitialCustomer = false
     /// The grid row the user marked (click, ↑/↓), so it stays visible while
     /// they type its numbers into Forefront in another window.
@@ -53,16 +56,23 @@ struct WeeklyReportView: View {
             header
             Divider()
             if let report {
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 22) {
-                        // A failed refresh keeps the last good report on screen
-                        // but must say so — the numbers may be stale.
-                        if loadError != nil { loadErrorBanner }
-                        calendarBanner
-                        heroRow(report)
-                        projectGridPanel(report)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 22) {
+                            // A failed refresh keeps the last good report on screen
+                            // but must say so — the numbers may be stale.
+                            if loadError != nil { loadErrorBanner }
+                            calendarBanner
+                            heroRow(report) {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    notAttributedExpanded = true
+                                    proxy.scrollTo(Self.notAttributedAnchor, anchor: .top)
+                                }
+                            }
+                            projectGridPanel(report)
+                        }
+                        .padding(28)
                     }
-                    .padding(28)
                 }
             } else if loadError != nil {
                 Spacer()
@@ -104,9 +114,22 @@ struct WeeklyReportView: View {
 
     /// Hands Review the week on screen, so "Review unattributed" lands on the
     /// week whose number the user is looking at rather than Review's own default.
-    private func openReviewForThisWeek() {
+    private func openReviewForThisWeek(landing: ReviewLanding? = nil) {
+        state.reviewTargetLanding = landing
         state.reviewTargetWeekStart = weekStart
         state.selectedSection = .review
+    }
+
+    /// Where a Not attributed line's time is listed in Review: app-only time
+    /// under All, short items behind the threshold toggle, hidden time under
+    /// Ignored.
+    private func reviewLanding(for line: NotAttributedLine) -> ReviewLanding {
+        switch line.kind {
+        case .open: ReviewLanding(filter: .open)
+        case .app, .otherApps: ReviewLanding(filter: .all)
+        case .short: ReviewLanding(filter: .open, showShort: true)
+        case .hidden: ReviewLanding(filter: .ignored)
+        }
     }
 
     // MARK: - Header
@@ -217,30 +240,37 @@ struct WeeklyReportView: View {
 
     // MARK: - Hero
 
+    /// Captured is everything the app recorded this week; Attributed is the
+    /// part with a customer, the figure copied to Forefront. The bar splits
+    /// the captured week into the attributed part and the Not attributed lines.
     @ViewBuilder
-    private func heroRow(_ report: WeeklyReport) -> some View {
+    private func heroRow(_ report: WeeklyReport, showNotAttributed: @escaping () -> Void) -> some View {
         let grand = report.grandTotal
-        // The same open figure the grid sums, so the two never disagree.
-        let open = openHoursPerDay.reduce(0, +)
-        let tracked = grand + open
-        let share = tracked > 0 ? Int((grand / tracked * 100).rounded()) : 100
+        let captured = report.capturedTotal
+        let share = captured > 0 ? Int((grand / captured * 100).rounded()) : 100
+        let assignable = notAttributed.filter { !$0.isHidden }.reduce(0) { $0 + $1.totalHours }
+        let parallel = report.doubleBookedHours
 
         HStack(alignment: .top, spacing: 18) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(isCurrentWeek ? "TRACKED THIS WEEK" : "TRACKED")
+                Text(isCurrentWeek ? "CAPTURED THIS WEEK" : "CAPTURED")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text(gridNum(tracked))
+                    Text(gridNum(captured))
                         .font(.system(size: 44, weight: .heavy, design: .rounded))
                     Text("h").font(.system(size: 22, weight: .bold)).foregroundStyle(.tertiary)
                 }
-                Text("\(oneDecimal(report.activeHours)) h at the keyboard · \(oneDecimal(max(0, grand - report.activeHours))) h in parallel")
+                Text("\(oneDecimal(report.keyboardHours)) h at the keyboard · \(oneDecimal(report.meetingHours)) h in meetings")
                     .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.secondary)
-                    .help("Keyboard time counts every minute once. Parallel time is meetings and work reported to two customers in the same minute, so the tracked total can exceed the clock.")
+                    .help("Everything the app recorded this week, with a customer or without one. Keyboard time counts every minute once; meetings count their booked time.")
+                if parallel >= 0.05 {
+                    Text("\(oneDecimal(parallel)) h double-booked")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .help("Two meetings at once bill twice until you pick the one you were in, in Review.")
+                }
                 Text("Same point last week: \(oneDecimal(lastWeekTotal)) h")
                     .font(.caption).foregroundStyle(.secondary)
-                if let reported { reportedStatus(reported, current: grand) }
             }
             .padding(22)
             .frame(width: 270, alignment: .leading)
@@ -250,18 +280,13 @@ struct WeeklyReportView: View {
                 HStack {
                     Text("Attributed").font(.system(size: 15, weight: .semibold))
                     Spacer()
-                    Text("\(gridNum(grand)) h · \(share)%").font(.system(size: 15, weight: .bold)).monospacedDigit()
+                    Text("\(gridNum(grand)) h · \(share)% of captured").font(.system(size: 15, weight: .bold)).monospacedDigit()
                 }
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.18))
-                        Capsule().fill(TM.accent).frame(width: geo.size.width * (tracked > 0 ? grand / tracked : 1))
-                    }
-                }
-                .frame(height: 8)
+                capturedBar(attributed: grand, captured: captured)
+                capturedLegend(attributed: grand)
                 HStack(spacing: 12) {
                     if backlogCount > 0 {
-                        Text("\(gridNum(open)) h open · \(backlogCount) item\(backlogCount == 1 ? "" : "s")")
+                        Text("\(gridNum(backlogHours)) h open · \(backlogCount) item\(backlogCount == 1 ? "" : "s")")
                             .font(.system(size: 13, weight: .semibold))
                         Button {
                             openReviewForThisWeek()
@@ -270,17 +295,79 @@ struct WeeklyReportView: View {
                         }
                         .buttonStyle(.borderedProminent).controlSize(.small)
                     } else {
-                        Label("All reviewed — nothing left to attribute", systemImage: "checkmark.circle.fill")
+                        Label("Nothing open in Review", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(TM.positive).font(.system(size: 13, weight: .semibold))
+                        if assignable >= 0.25 {
+                            Text("\(gridNum(assignable)) h without a customer can still be assigned")
+                                .font(.system(size: 13)).foregroundStyle(.secondary)
+                        }
+                    }
+                    if report.notAttributedTotal > 0 {
+                        Button("See what's missing", action: showNotAttributed)
+                            .buttonStyle(.link).font(.system(size: 13, weight: .semibold))
                     }
                     Spacer()
                 }
+                if let reported { reportedStatus(reported, current: grand) }
                 Text("\(rounding.label); day totals keep their true sum. Hover a cell for its raw value.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
             .glassCard()
+        }
+    }
+
+    /// The captured week as one bar: attributed, then each Not attributed
+    /// line, hidden time last and hatched.
+    private func capturedBar(attributed: Double, captured: Double) -> some View {
+        GeometryReader { geo in
+            let gaps = CGFloat(notAttributed.count) * 2
+            let width = max(0, geo.size.width - gaps)
+            HStack(spacing: 2) {
+                if attributed > 0 {
+                    Rectangle().fill(TM.accent)
+                        .frame(width: captured > 0 ? width * attributed / captured : width)
+                }
+                ForEach(Array(notAttributed.enumerated()), id: \.element.id) { i, line in
+                    notAttributedSwatch(line, index: i)
+                        .frame(width: captured > 0 ? width * line.totalHours / captured : 0)
+                }
+                Spacer(minLength: 0)
+            }
+            .background(Color.secondary.opacity(0.18))
+            .clipShape(Capsule())
+        }
+        .frame(height: 10)
+        .accessibilityElement()
+        .accessibilityLabel("Of \(gridNum(captured)) hours captured: \(gridNum(attributed)) attributed"
+                            + notAttributed.map { ", \(gridNum($0.totalHours)) \($0.label)" }.joined())
+    }
+
+    private func capturedLegend(attributed: Double) -> some View {
+        FlowLayout(spacing: 16, lineSpacing: 6) {
+            legendItem(Rectangle().fill(TM.accent), "Attributed \(gridNum(attributed))")
+            ForEach(Array(notAttributed.enumerated()), id: \.element.id) { i, line in
+                legendItem(notAttributedSwatch(line, index: i), "\(line.label) \(gridNum(line.totalHours))")
+            }
+        }
+    }
+
+    private func legendItem(_ swatch: some View, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            swatch.frame(width: 10, height: 10).clipShape(.rect(cornerRadius: 3))
+            Text(text).font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+        }
+    }
+
+    /// Open items in a soft accent, app-only and short time in greys that
+    /// step down in lightness, hidden time hatched.
+    @ViewBuilder
+    private func notAttributedSwatch(_ line: NotAttributedLine, index: Int) -> some View {
+        switch line.kind {
+        case .hidden: HatchFill()
+        case .open: Rectangle().fill(TM.accent.opacity(0.45))
+        default: Rectangle().fill(Color.secondary.opacity(max(0.25, 0.75 - Double(index) * 0.12)))
         }
     }
 
@@ -341,19 +428,18 @@ struct WeeklyReportView: View {
 
     /// The one table: collapsible customer rows with their projects, one
     /// column per weekday (with that day's open backlog linking into Review),
-    /// each row's share of the week, then Attributed, Unattributed → Review
-    /// and Tracked. Rows are striped and one can be marked (click, ↑/↓), so the
-    /// eye keeps its row while typing the numbers into Forefront in another
-    /// window. Its on-screen twin is the TSV that "Copy for Forefront" produces.
+    /// each row's share of the captured week, then Attributed, the Not
+    /// attributed lane and Captured. Rows are striped and one can be marked
+    /// (click, ↑/↓), so the eye keeps its row while typing the numbers into
+    /// Forefront in another window. Its on-screen twin is the TSV that "Copy
+    /// for Forefront" produces, which holds the attributed rows only.
     @ViewBuilder
     private func projectGridPanel(_ report: WeeklyReport) -> some View {
         let (lines, zeroCount) = gridLines(gridGroups)
-        // The grid's own open figure is the sum of its day cells, so rows and
-        // columns agree (the hero's figure comes from the week-wide backlog).
-        let open = openHoursPerDay.reduce(0, +)
+        let captured = report.capturedTotal
 
         VStack(alignment: .leading, spacing: 0) {
-            if gridGroups.isEmpty && backlogCount == 0 {
+            if gridGroups.isEmpty && notAttributed.isEmpty && backlogCount == 0 {
                 Text("Nothing tracked this week yet.")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                     .padding(22)
@@ -363,45 +449,23 @@ struct WeeklyReportView: View {
                     Divider().padding(.bottom, 6)
 
                     ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
-                        lineRow(line, striped: i % 2 == 1, grand: report.grandTotal)
+                        lineRow(line, striped: i % 2 == 1, captured: captured)
                             .padding(.top, i > 0 && line.isCustomer ? 6 : 0)
                     }
 
                     Divider().padding(.top, 9)
 
-                    summaryRow("Attributed", report.dayTotals, total: report.grandTotal, weight: .bold)
+                    summaryRow("Attributed", report.dayTotals, total: report.grandTotal, weight: .bold,
+                               note: captured > 0 ? "\(Int((report.grandTotal / captured * 100).rounded()))% · what you copy to Forefront" : nil)
 
-                    if backlogCount > 0 {
-                        HStack(spacing: Self.columnSpacing) {
-                            Button { openReviewForThisWeek() } label: {
-                                HStack(spacing: 6) {
-                                    Text("Unattributed").font(.system(size: 13, weight: .semibold))
-                                    Image(systemName: "arrow.right").font(.system(size: 10, weight: .bold))
-                                    Text("Review").font(.system(size: 13, weight: .semibold))
-                                    Spacer(minLength: 0)
-                                }
-                                .foregroundStyle(TM.accent)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .frame(width: Self.nameWidth, alignment: .leading)
-                            ForEach(Array(openHoursPerDay.enumerated()), id: \.offset) { _, h in
-                                Text(h > 0 ? gridNum(h) : "·")
-                                    .font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
-                                    .foregroundStyle(h > 0 ? TM.accent : Color(.quaternaryLabelColor))
-                                    .frame(width: Self.dayWidth, alignment: .trailing)
-                            }
-                            Text(gridNum(open))
-                                .font(.system(size: 12.5, weight: .semibold)).monospacedDigit().foregroundStyle(TM.accent)
-                                .frame(width: Self.totalWidth, alignment: .trailing)
-                            shareSpacer
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
+                    if !notAttributed.isEmpty {
+                        notAttributedLane(report, captured: captured)
                     }
 
-                    summaryRow("Tracked", zip(report.dayTotals, openHoursPerDay).map(+), total: report.grandTotal + open,
-                               weight: .heavy)
+                    Divider().padding(.top, 9)
+
+                    summaryRow("Captured", report.capturedPerDay, total: captured, weight: .heavy,
+                               note: "\(oneDecimal(report.keyboardHours)) h keyboard · \(oneDecimal(report.meetingHours)) h meetings")
                 }
                 .padding(.horizontal, 12).padding(.top, 18).padding(.bottom, 10)
                 .focusable()
@@ -462,7 +526,7 @@ struct WeeklyReportView: View {
             Text("TOTAL")
                 .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: Self.totalWidth, alignment: .trailing)
-            Text("SHARE OF WEEK")
+            Text("SHARE OF CAPTURED")
                 .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 .padding(.leading, 14)
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
@@ -472,7 +536,7 @@ struct WeeklyReportView: View {
     }
 
     @ViewBuilder
-    private func lineRow(_ line: GridLine, striped: Bool, grand: Double) -> some View {
+    private func lineRow(_ line: GridLine, striped: Bool, captured: Double) -> some View {
         let marked = markedLineID == line.id
         let (group, perDay, raw, total, isCustomer): (GridGroup, [Double], [Double]?, Double, Bool) = switch line {
         case .customer(let g, _): (g, g.perDay, nil, g.total, true)
@@ -489,7 +553,7 @@ struct WeeklyReportView: View {
             Text(gridNum(total))
                 .font(.system(size: isCustomer ? 13 : 12.5, weight: isCustomer ? .bold : .semibold)).monospacedDigit()
                 .frame(width: Self.totalWidth, alignment: .trailing)
-            shareBar(grand > 0 ? total / grand : 0,
+            shareBar(captured > 0 ? total / captured : 0,
                      color: isCustomer ? group.color : group.color.opacity(0.55),
                      height: isCustomer ? 6 : 4)
         }
@@ -574,7 +638,7 @@ struct WeeklyReportView: View {
         return .handled
     }
 
-    /// The row's slice of the week's attributed hours, as a bar and a percentage.
+    /// The row's slice of the captured week, as a bar and a percentage.
     private func shareBar(_ fraction: Double, color: Color, height: CGFloat) -> some View {
         let pct = fraction * 100
         return HStack(spacing: 10) {
@@ -599,7 +663,8 @@ struct WeeklyReportView: View {
     }
 
     @ViewBuilder
-    private func summaryRow(_ label: String, _ perDay: [Double], total: Double, weight: Font.Weight) -> some View {
+    private func summaryRow(_ label: String, _ perDay: [Double], total: Double, weight: Font.Weight,
+                            note: String? = nil) -> some View {
         HStack(spacing: Self.columnSpacing) {
             Text(label).font(.system(size: 13, weight: weight))
                 .frame(width: Self.nameWidth, alignment: .leading)
@@ -613,18 +678,135 @@ struct WeeklyReportView: View {
             Text(gridNum(total))
                 .font(.system(size: 13, weight: weight)).monospacedDigit()
                 .frame(width: Self.totalWidth, alignment: .trailing)
-            shareSpacer
+            if let note {
+                Text(note).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                    .padding(.leading, 14)
+                    .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+            } else {
+                shareSpacer
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
     }
 
+    static let notAttributedAnchor = "notAttributed"
+
+    /// Captured time with no customer: a collapsible header row, then what
+    /// can still be assigned (open items, app-only time, short items) and
+    /// what the user hid. None of it is copied to Forefront; assigning a
+    /// line's time moves it up into its customer.
+    @ViewBuilder
+    private func notAttributedLane(_ report: WeeklyReport, captured: Double) -> some View {
+        let assignable = notAttributed.filter { !$0.isHidden }
+        let hidden = notAttributed.filter(\.isHidden)
+        let total = report.notAttributedTotal
+
+        VStack(spacing: 0) {
+            HStack(spacing: Self.columnSpacing) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { notAttributedExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(notAttributedExpanded ? 90 : 0))
+                            .frame(width: 16, height: 16)
+                        HatchFill().frame(width: 11, height: 11).clipShape(.rect(cornerRadius: 3))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Not attributed").font(.system(size: 13.5, weight: .semibold))
+                            Text("Captured, never copied to Forefront")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(width: Self.nameWidth, alignment: .leading)
+                .accessibilityLabel("Not attributed, \(gridNum(total)) hours, \(notAttributedExpanded ? "expanded" : "collapsed")")
+                ForEach(0..<7, id: \.self) { i in
+                    dayCell(report.notAttributedPerDay[i], raw: nil, day: days[i], weight: .semibold, muted: true)
+                }
+                Text(gridNum(total))
+                    .font(.system(size: 13, weight: .bold)).monospacedDigit().foregroundStyle(.secondary)
+                    .frame(width: Self.totalWidth, alignment: .trailing)
+                shareBar(captured > 0 ? total / captured : 0, color: Color.secondary.opacity(0.6), height: 6)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: 6))
+            .id(Self.notAttributedAnchor)
+
+            if notAttributedExpanded {
+                if !assignable.isEmpty {
+                    laneSubheader("CAN STILL BE ASSIGNED · \(gridNum(assignable.reduce(0) { $0 + $1.totalHours })) H")
+                    ForEach(Array(assignable.enumerated()), id: \.element.id) { i, line in
+                        notAttributedRow(line, swatchIndex: notAttributed.firstIndex(of: line) ?? i,
+                                         striped: i % 2 == 1, captured: captured)
+                    }
+                }
+                if !hidden.isEmpty {
+                    laneSubheader("HIDDEN BY YOU · \(gridNum(hidden.reduce(0) { $0 + $1.totalHours })) H")
+                    ForEach(hidden) { line in
+                        notAttributedRow(line, swatchIndex: notAttributed.firstIndex(of: line) ?? 0,
+                                         striped: false, captured: captured)
+                    }
+                }
+            }
+        }
+        .padding(.top, 10)
+    }
+
+    private func laneSubheader(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
+            .padding(.leading, 44)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.top, 10).padding(.bottom, 4)
+    }
+
+    private func notAttributedRow(_ line: NotAttributedLine, swatchIndex: Int, striped: Bool, captured: Double) -> some View {
+        HStack(spacing: Self.columnSpacing) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    notAttributedSwatch(line, index: swatchIndex)
+                        .frame(width: 9, height: 9).clipShape(.rect(cornerRadius: 2.5))
+                    Text(line.label).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    Button("Review") { openReviewForThisWeek(landing: reviewLanding(for: line)) }
+                        .buttonStyle(.link).font(.system(size: 11.5))
+                        .help(line.isHidden ? "Review's Ignored filter restores hidden apps, sites and repos; hidden pages are under Settings › Ignored"
+                                            : "Assign this time in Review")
+                }
+                Text(line.detail)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+            }
+            .padding(.leading, 24)
+            .frame(width: Self.nameWidth, alignment: .leading)
+            .help(line.detail)
+            ForEach(0..<7, id: \.self) { i in
+                dayCell(line.perDayHours[i], raw: line.rawPerDayHours[i], day: days[i], weight: .regular, muted: true)
+            }
+            Text(gridNum(line.totalHours))
+                .font(.system(size: 12.5, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
+                .frame(width: Self.totalWidth, alignment: .trailing)
+            shareBar(captured > 0 ? line.totalHours / captured : 0,
+                     color: line.isHidden ? Color.secondary.opacity(0.3) : Color.secondary.opacity(0.55), height: 4)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(striped ? Color.primary.opacity(0.045) : .clear, in: .rect(cornerRadius: 6))
+    }
+
     /// A cell: a click marks its row (the row's gesture), a double-click or the
     /// context menu opens that day in My day; hover shows the raw value.
-    private func dayCell(_ h: Double, raw: Double?, day: Date, weight: Font.Weight) -> some View {
+    private func dayCell(_ h: Double, raw: Double?, day: Date, weight: Font.Weight, muted: Bool = false) -> some View {
         Group {
             if h > 0 {
                 Text(gridNum(h)).font(.system(size: 12.5, weight: weight)).monospacedDigit()
+                    .foregroundStyle(muted ? Color.secondary : Color.primary)
             } else {
                 Text("·").font(.system(size: 12.5)).foregroundStyle(Color(.quaternaryLabelColor))
             }
@@ -793,6 +975,8 @@ struct WeeklyReportView: View {
 
                     let report = try computeWeek(weekValue)
                     let prev = try computeWeek(prevWeek)
+                    let notAttributed = report.notAttributedLines(hidden: try database.allHiddenSignals(),
+                                                                  reviewMinMinutes: reviewMinMinutes)
                     let customers = try database.allCustomersIncludingArchived()   // retired projects keep their names
                     let projects = try database.allProjectsIncludingArchived()
                     // Actionable review backlog for this week — same pool the
@@ -817,7 +1001,8 @@ struct WeeklyReportView: View {
                         openHours[i] = rounding.round(units.reduce(0) { $0 + $1.totalSeconds } / 3600.0)
                     }
                     return ReloadPayload(report: report,
-                                         lastWeekTotal: prev.dayTotals.prefix(todayIndex + 1).reduce(0, +),
+                                         lastWeekTotal: prev.capturedPerDay.prefix(todayIndex + 1).reduce(0, +),
+                                         notAttributed: notAttributed,
                                          customers: customers, projects: projects,
                                          backlogCount: backlog.count,
                                          backlogHours: backlog.reduce(0) { $0 + $1.totalSeconds } / 3600.0,
@@ -827,6 +1012,7 @@ struct WeeklyReportView: View {
                 if Task.isCancelled { return }
                 self.report = computed.report
                 self.lastWeekTotal = computed.lastWeekTotal
+                self.notAttributed = computed.notAttributed
                 self.customers = computed.customers
                 self.projects = computed.projects
                 self.backlogCount = computed.backlogCount
@@ -869,6 +1055,7 @@ struct WeeklyReportView: View {
 private struct ReloadPayload {
     let report: WeeklyReport
     let lastWeekTotal: Double
+    let notAttributed: [NotAttributedLine]
     let customers: [Customer]
     let projects: [Project]
     let backlogCount: Int
@@ -876,4 +1063,67 @@ private struct ReloadPayload {
     let openCountPerDay: [Int]
     let openHoursPerDay: [Double]
     let reported: ReportedWeek?
+}
+
+/// Diagonal stripes: time the user hid, shown but set apart.
+private struct HatchFill: View {
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color.secondary.opacity(0.12)))
+            var stripes = Path()
+            var x = -size.height
+            while x < size.width {
+                stripes.move(to: CGPoint(x: x, y: size.height))
+                stripes.addLine(to: CGPoint(x: x + size.height, y: 0))
+                x += 4
+            }
+            ctx.stroke(stripes, with: .color(Color.secondary.opacity(0.6)), lineWidth: 1.2)
+        }
+    }
+}
+
+/// Lays children out left to right, wrapping to a new line when full.
+private struct FlowLayout: Layout {
+    var spacing: CGFloat
+    var lineSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
+        let width = rows.map(\.width).max() ?? 0
+        let height = rows.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(width: bounds.width, subviews: subviews) {
+            var x = bounds.minX
+            for i in row.indices {
+                let size = subviews[i].sizeThatFits(.unspecified)
+                subviews[i].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private struct Row { var indices: [Int] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var row = Row()
+        for i in subviews.indices {
+            let size = subviews[i].sizeThatFits(.unspecified)
+            let needed = row.indices.isEmpty ? size.width : row.width + spacing + size.width
+            if !row.indices.isEmpty && needed > width {
+                rows.append(row)
+                row = Row()
+            }
+            row.width = row.indices.isEmpty ? size.width : row.width + spacing + size.width
+            row.height = max(row.height, size.height)
+            row.indices.append(i)
+        }
+        if !row.indices.isEmpty { rows.append(row) }
+        return rows
+    }
 }
