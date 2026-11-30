@@ -47,6 +47,9 @@ actor CommandCenterSync {
     ) throws -> CommandCenterSyncResult {
         var result = CommandCenterSyncResult(startedAt: Date(), finishedAt: Date())
         let now = Date()
+        // An archived twin beside an active row would make the archive pass
+        // below fail on the unique index, so fold twins in before anything else.
+        try database.mergeCommandCenterTwins()
         var customerByExternalID: [String: Customer] = [:]
 
         // ---- Customers (CC "clients" → local "customers")
