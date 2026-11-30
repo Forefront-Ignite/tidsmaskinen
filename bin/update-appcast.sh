@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepends a new <item> to appcast.xml for the just-released version.
+# Adds the <item> for the just-released version as the last item of appcast.xml.
 #
 # Usage:   ./bin/update-appcast.sh <version> <sign_update-output>
 # Example: ./bin/update-appcast.sh 0.2.0 'sparkle:edSignature="..." length="12345"'
@@ -8,6 +8,12 @@
 # (a single line: `sparkle:edSignature="..." length="..."`). The enclosure URL
 # is derived from the version and points at the copy the release workflow
 # publishes to GitHub Pages (the repo itself may be private).
+#
+# Safe to run again for the same version (a rerun of a failed release): the
+# version's existing item is replaced, so the new build's signature wins and
+# the feed never lists one version twice. It refuses a version older than the
+# newest one in the feed. Each Pages deploy replaces the whole site, so
+# republishing an old release would take down the newer zip the feed offers.
 
 set -euo pipefail
 
@@ -43,14 +49,30 @@ NEW_ITEM=$(cat <<EOF
 EOF
 )
 
-APPCAST_PATH="$APPCAST" NEW_ITEM="$NEW_ITEM" python3 - <<'PY'
+APPCAST_PATH="$APPCAST" NEW_ITEM="$NEW_ITEM" VERSION="$VERSION" python3 - <<'PY'
 import os, re, sys
 
 path = os.environ['APPCAST_PATH']
 item = os.environ['NEW_ITEM']
+version = os.environ['VERSION']
 
 with open(path, 'r', encoding='utf-8') as f:
     content = f.read()
+
+def key(v):
+    return tuple(int(p) for p in re.findall(r'\d+', v))
+
+listed = re.findall(r'<sparkle:version>([^<]+)</sparkle:version>', content)
+newer = [v for v in listed if key(v) > key(version)]
+if newer:
+    sys.exit(f"appcast.xml already offers {max(newer, key=key)}, newer than {version}: "
+             "republishing would replace the newer zip on Pages. Cut a new tag instead.")
+
+# Drop this version's earlier item (a rerun), staying inside one <item>.
+content = re.sub(
+    r'[ \t]*<item>(?:(?!</item>).)*?<sparkle:version>' + re.escape(version)
+    + r'</sparkle:version>.*?</item>[ \t]*\n?',
+    '', content, flags=re.S)
 
 # Insert just before </channel> so items follow the channel metadata.
 # Sparkle picks the highest <sparkle:version> regardless of order.
@@ -63,4 +85,4 @@ with open(path, 'w', encoding='utf-8') as f:
     f.write(content)
 PY
 
-echo "Prepended item for v$VERSION to appcast.xml"
+echo "Wrote the item for v$VERSION to appcast.xml"

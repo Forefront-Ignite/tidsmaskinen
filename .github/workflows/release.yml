@@ -22,7 +22,7 @@ jobs:
     # allows main): Settings → Environments → github-pages.
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url || steps.deployment_last.outputs.page_url }}
     # macOS 26 (Tahoe) runner — required for the macOS 26 SDK that the app's
     # Liquid Glass APIs (glassEffect, .rect, …) build against. macos-15/Xcode 16
     # has no macOS 26 SDK and the build fails to compile.
@@ -152,17 +152,57 @@ jobs:
       # which stays public even when the repository is private. Each deploy
       # replaces the whole site, so it only ever carries the newest zip;
       # Sparkle never downloads anything older than the top item anyway.
+      #
+      # The artifact is named per run attempt. A rerun keeps the artifacts of
+      # earlier attempts, and deploy-pages refuses to choose when it finds two
+      # with its name ("Multiple artifacts named github-pages"), so a rerun
+      # with one shared name could never deploy.
       - name: Upload update site
         uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+          name: github-pages-${{ github.run_attempt }}
 
       # Deploy before the appcast is pushed to main: builds ≤ 0.3.15 read
       # main's copy the moment it lands, and their download would 404 until
       # Pages serves the zip.
+      #
+      # deploy-pages can list a run's artifacts before a just-finalized upload
+      # shows up ("No artifacts named …", actions/deploy-pages#451), so it
+      # waits first and retries twice. That is cheaper than a rerun, which
+      # rebuilds and renotarizes for ten minutes.
+      - name: Wait for the artifact listing
+        run: sleep 10
+
       - name: Deploy update site to GitHub Pages
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+
+      - name: Wait before retrying the deploy
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - name: Retry the deploy
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+
+      - name: Wait before the last deploy attempt
+        if: steps.deployment_retry.outcome == 'failure'
+        run: sleep 90
+
+      - name: Deploy one last time
+        id: deployment_last
+        if: steps.deployment_retry.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
       - name: Verify update site
         env:
