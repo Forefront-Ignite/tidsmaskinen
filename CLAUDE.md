@@ -151,6 +151,8 @@ git push origin v0.2.0
 
 The `.github/workflows/release.yml` workflow then signs (Developer ID), notarizes, packages, publishes a GitHub Release with `Tidsmaskinen.zip` attached, deploys `appcast.xml` plus the zip to GitHub Pages, verifies the zip is reachable, and only then appends the new `<item>` to `appcast.xml` on `main` (`bin/update-appcast.sh` inserts it just before `</channel>`, so the file is oldest first; Sparkle picks the highest `sparkle:version`, not the first item). Installed apps pick up the new version on their next Sparkle check (daily) or when the user clicks "Check for Updates" in the menu bar.
 
+A failed release is fixed by rerunning it (`gh run rerun <run-id> --failed`), never by a new tag. Every step is safe to repeat. The release step overwrites the zip, and the feed is rebuilt from `main` with the new build's signature. The Pages artifact is named per run attempt, so earlier attempts' artifacts don't collide with it. The deploy waits for and retries deploy-pages' artifact-listing race (actions/deploy-pages#451). Notarization failing with HTTP 403 "A required agreement is missing or has expired" means Apple has an updated developer agreement that the team's Account Holder must accept. Accept it, then rerun.
+
 `bin/make-app.sh` keeps its local-dev defaults (self-signed, no notarization, no Sparkle keys) and only switches behaviour when these env vars are set:
 
 | Env var | Purpose |
