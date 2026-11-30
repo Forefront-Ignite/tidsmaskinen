@@ -161,7 +161,92 @@ final class CommandCenterSyncTests: XCTestCase {
             projects: []
         )
         XCTAssertEqual(try db.allCustomers().map(\.id), ["new"])
-        XCTAssertEqual(try db.allCustomersIncludingArchived().count, 2)
+        // The sync folds the archived twin into the active row.
+        XCTAssertEqual(try db.allCustomersIncludingArchived().map(\.id), ["new"])
+    }
+
+    /// The reported bug: with an archived twin beside an active row, archiving
+    /// the active row (its engagement closed) violated the unique index on
+    /// (externalSource, externalID), and every later sync failed. The sync now
+    /// merges twins first, moving what pointed at the twin onto the kept row.
+    func testTwinsMergeSoTheArchivePassNoLongerFails() async throws {
+        let db = try AppDatabase.inMemoryForTesting()
+        let now = Date()
+        let cc = ExternalSource.commandCenter.rawValue
+        let archived = ExternalSource.commandCenterArchived.rawValue
+        try db.upsert(Customer(id: "c-old", name: "ICAx", color: nil, createdAt: now,
+                               externalSource: archived, externalID: "c1", externalSyncedAt: now))
+        try db.upsert(Customer(id: "c-new", name: "ICAx", color: nil, createdAt: now,
+                               externalSource: cc, externalID: "c1", externalSyncedAt: now))
+        try db.upsert(Project(id: "p-old", customerID: "c-old", name: "Playbook (old)", color: nil, createdAt: now,
+                              externalSource: archived, externalID: "e1", externalSyncedAt: now))
+        try db.upsert(Project(id: "p-new", customerID: "c-new", name: "Playbook", color: nil, createdAt: now,
+                              externalSource: cc, externalID: "e1", externalSyncedAt: now))
+        // References to the twins. rules.customerID cascades on delete, so a
+        // rule left on the customer twin would be lost with it.
+        try db.upsert(Rule(id: "r-customer", customerID: "c-old", projectID: nil, kind: .gitRepoSlug,
+                           pattern: "icax/*", priority: 100, createdAt: now))
+        try db.upsert(Rule(id: "r-project", customerID: "c-old", projectID: "p-old", kind: .urlHost,
+                           pattern: "playbook.example", priority: 100, createdAt: now))
+        try await db.dbQueue.write { db in
+            try db.execute(sql: """
+                INSERT INTO meeting_series_attributions (seriesMasterID, customerID, projectID, isIgnored, updatedAt)
+                VALUES ('series', 'c-old', 'p-old', 0, ?)
+                """, arguments: [now])
+        }
+
+        // The engagement closed upstream, so the active project is archived.
+        let sync = CommandCenterSync(database: db, client: CommandCenterClient())
+        let result = try await sync.reconcile(
+            clients: [CommandCenter.Client(id: "c1", name: "ICAx", status: "active")],
+            projects: [project(id: "e1", name: "Playbook", clientId: "c1", clientName: "ICAx", status: "closed")]
+        )
+
+        XCTAssertEqual(result.projectsArchived, 1)
+        XCTAssertEqual(try db.allCustomersIncludingArchived().map(\.id), ["c-new"])
+        let projects = try db.allProjectsIncludingArchived()
+        XCTAssertEqual(projects.map(\.id), ["p-new"])
+        XCTAssertEqual(projects.first?.externalSource, archived)
+        XCTAssertEqual(projects.first?.customerID, "c-new")
+        let rules = Dictionary(uniqueKeysWithValues: try db.allRules().map { ($0.id, $0) })
+        XCTAssertEqual(rules["r-customer"]?.customerID, "c-new")
+        XCTAssertEqual(rules["r-project"]?.customerID, "c-new")
+        XCTAssertEqual(rules["r-project"]?.projectID, "p-new")
+        let series = try db.meetingSeriesAttribution(seriesID: "series")
+        XCTAssertEqual(series?.customerID, "c-new")
+        XCTAssertEqual(series?.projectID, "p-new")
+    }
+
+    /// A merged reference takes the project's customer as of this feed: when
+    /// the same sync moves the project to another client, the reference must
+    /// follow it rather than keep the customer it had before.
+    func testMergedReferencesTakeTheCustomerFromThisFeed() async throws {
+        let db = try AppDatabase.inMemoryForTesting()
+        let now = Date()
+        try db.upsert(Customer(id: "a", name: "A", color: nil, createdAt: now,
+                               externalSource: ExternalSource.commandCenter.rawValue, externalID: "ca",
+                               externalSyncedAt: now))
+        try db.upsert(Project(id: "p-old", customerID: "a", name: "P", color: nil, createdAt: now,
+                              externalSource: ExternalSource.commandCenterArchived.rawValue, externalID: "e1",
+                              externalSyncedAt: now))
+        try db.upsert(Project(id: "p-new", customerID: "a", name: "P", color: nil, createdAt: now,
+                              externalSource: ExternalSource.commandCenter.rawValue, externalID: "e1",
+                              externalSyncedAt: now))
+        try db.upsert(Rule(id: "r", customerID: "a", projectID: "p-old", kind: .gitRepoSlug,
+                           pattern: "p/*", priority: 100, createdAt: now))
+
+        let sync = CommandCenterSync(database: db, client: CommandCenterClient())
+        _ = try await sync.reconcile(
+            clients: [CommandCenter.Client(id: "ca", name: "A", status: "active"),
+                      CommandCenter.Client(id: "cb", name: "B", status: "active")],
+            projects: [project(id: "e1", name: "P", clientId: "cb", clientName: "B")]
+        )
+
+        let b = try XCTUnwrap(try db.customer(externalSource: .commandCenter, externalID: "cb"))
+        XCTAssertEqual(try db.allProjectsIncludingArchived().map(\.customerID), [b.id])
+        let rule = try XCTUnwrap(try db.allRules().first)
+        XCTAssertEqual(rule.projectID, "p-new")
+        XCTAssertEqual(rule.customerID, b.id)
     }
 
 }

@@ -957,6 +957,60 @@ struct AppDatabase {
         }
     }
 
+    /// Tables whose `customerID` / `projectID` hold a local customer or project id.
+    private static let customerReferenceTables = [
+        "activity_samples", "calendar_events", "cells_calls", "claude_sessions",
+        "meeting_series_attributions", "mic_sessions", "projects", "rules",
+    ]
+    private static let projectReferenceTables = customerReferenceTables.filter { $0 != "projects" }
+
+    /// Earlier syncs could leave an archived Command Center row beside an active
+    /// one for the same external id. Archiving the active one then hit the unique
+    /// index on (externalSource, externalID), and every sync failed from then on.
+    /// This folds each archived twin into its active row: everything that pointed
+    /// at the twin now points at the active row, and the twin is deleted. A
+    /// project's references also take its customer, so they stay consistent.
+    /// Returns the number of twins merged.
+    @discardableResult
+    func mergeCommandCenterTwins() throws -> Int {
+        try dbQueue.write { db in
+            let arguments: StatementArguments = [
+                ExternalSource.commandCenter.rawValue, ExternalSource.commandCenterArchived.rawValue,
+            ]
+            var merged = 0
+            // Customers first, so a project moved here lands under the customer that stays.
+            let customerTwins = try Row.fetchAll(db, sql: """
+                SELECT twin.id AS twin, kept.id AS kept FROM customers twin
+                JOIN customers kept ON kept.externalID = twin.externalID AND kept.externalSource = ?
+                WHERE twin.externalSource = ?
+                """, arguments: arguments)
+            for row in customerTwins {
+                let twin: String = row["twin"], kept: String = row["kept"]
+                for table in Self.customerReferenceTables {
+                    try db.execute(sql: "UPDATE \(table) SET customerID = ? WHERE customerID = ?",
+                                   arguments: [kept, twin])
+                }
+                try db.execute(sql: "DELETE FROM customers WHERE id = ?", arguments: [twin])
+                merged += 1
+            }
+            let projectTwins = try Row.fetchAll(db, sql: """
+                SELECT twin.id AS twin, kept.id AS kept, kept.customerID AS customer FROM projects twin
+                JOIN projects kept ON kept.externalID = twin.externalID AND kept.externalSource = ?
+                WHERE twin.externalSource = ?
+                """, arguments: arguments)
+            for row in projectTwins {
+                let twin: String = row["twin"], kept: String = row["kept"], customer: String = row["customer"]
+                for table in Self.projectReferenceTables {
+                    try db.execute(sql: "UPDATE \(table) SET projectID = ?, customerID = ? WHERE projectID = ?",
+                                   arguments: [kept, customer, twin])
+                }
+                try db.execute(sql: "DELETE FROM projects WHERE id = ?", arguments: [twin])
+                merged += 1
+            }
+            return merged
+        }
+    }
+
     func externalCustomerCount(source: ExternalSource) throws -> Int {
         try dbQueue.read { db in
             try Customer

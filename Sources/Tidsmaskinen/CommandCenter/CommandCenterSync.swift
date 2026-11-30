@@ -180,6 +180,12 @@ actor CommandCenterSync {
             }
         }
 
+        // An archived twin beside an active row would make the archive passes
+        // fail on the unique index, so fold twins in first. It runs after the
+        // upserts so a merged reference takes the project's customer as of
+        // this feed, not the one it had before a reparent in the same sync.
+        try database.mergeCommandCenterTwins()
+
         result.projectsArchived = try database.archiveMissingProjects(
             source: .commandCenter,
             keepingExternalIDs: keptProjectIDs
